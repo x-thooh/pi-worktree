@@ -22,6 +22,20 @@
   for the session instead of re-running `git rev-parse` on every status refresh.
 - Config hardening: the user/project config files are read once per call, and a
   non-positive `createTimeoutMs` is ignored instead of passed to `pi.exec`.
+- The config snapshot is cached per session, so a settling agent no longer re-reads
+  the config files every turn.
+- The footer's token totals now count `compaction` and `branch_summary` usage
+  entries, so compacted sessions no longer show near-zero stats.
+- The footer mirrors the built-in routing annotation (`→ <model>`) for
+  virtual-model sessions, derived from the latest successful response.
+- The footer renders a missing thinking level as "thinking off", matching the
+  built-in footer.
+- Footer takeover state (installed flag, tui handle, git-layout cache) is
+  per-extension-instance instead of module-global, so two instances in one
+  process cannot restore or keep each other's footer.
+- The idle status line no longer appends "nothing" for a zero-zero work count.
+- `/wt-clean` filters live-session records in the data layer by action, not by
+  matching the rendered "in use" prefix.
 
 ## [0.4.0]
 
