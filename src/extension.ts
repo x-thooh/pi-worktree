@@ -1031,14 +1031,21 @@ function describeReap(r: ReapReport): string | null {
 }
 
 /** Per-record listing for `/wt-clean`, one line each. */
-export function describeReapEntries(r: ReapReport, dryRun: boolean): string[] {
+export function describeReapEntries(
+  r: ReapReport,
+  dryRun: boolean,
+  opts: { skipActions?: ReapAction[] } = {},
+): string[] {
   const verb: Record<ReapAction, string> = {
     none: "in use",
     "drop-record": dryRun ? "forget record" : "forgot record",
     "remove-worktree": dryRun ? "would remove" : "removed",
     keep: "kept",
   }
-  return r.entries.map((e) => `${verb[e.action]}  ${e.branch}  (${e.note})`)
+  const skip = new Set(opts.skipActions ?? [])
+  return r.entries
+    .filter((e) => !skip.has(e.action))
+    .map((e) => `${verb[e.action]}  ${e.branch}  (${e.note})`)
 }
 
 /** Look up a just-created branch's worktree path via `wt list` (fallback when switch JSON is unreadable). */
@@ -1647,7 +1654,7 @@ export default async function (pi: ExtensionAPI) {
         return
       }
       const report = await reapAbandoned(pi, ctx.cwd, session.sessionId, { dryRun: !apply })
-      const lines = describeReapEntries(report, !apply).filter((l) => !l.startsWith("in use"))
+      const lines = describeReapEntries(report, !apply, { skipActions: ["none"] })
       if (state) lines.push(`in use  ${state.branch}  (this session, never touched)`)
       // Worktrees git knows about but no record owns: listed, never removed.
       const common = await gitCommonDir(pi, ctx.cwd)

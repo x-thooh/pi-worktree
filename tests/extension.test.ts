@@ -519,4 +519,9 @@ test("describeReapEntries words a dry run differently from an applied pass", () 
   ])
   assert.equal(describeReapEntries(report, false)[0], "removed  pi/a  (empty)")
   assert.equal(describeReapEntries(report, false)[2], "forgot record  pi/c  (directory gone)")
+
+  // /wt-clean drops live sessions by action, not by matching the rendered text
+  const withoutLive = describeReapEntries(report, true, { skipActions: ["none"] })
+  assert.equal(withoutLive.some((l) => l.includes("pi/d")), false)
+  assert.equal(withoutLive.length, 3)
 })
