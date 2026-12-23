@@ -325,7 +325,7 @@ const STATUS_KEY = "wt-worktree"
 export async function statusLine(pi: ExtensionAPI, st: WorktreeState, work?: PendingWork | null): Promise<string> {
   const base = await refLabel(pi, st.path, st.base, st.baseIsRemote)
   const parts = [`wt · local ${st.branch}`, `← ${base}`, `→ local ${st.target}`]
-  if (work) parts.push(describeWork(work))
+  if (work && hasWork(work)) parts.push(describeWork(work))
   return parts.join(" ")
 }
 

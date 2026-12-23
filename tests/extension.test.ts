@@ -221,6 +221,13 @@ test("statusLine separates the local branch, its base and the local target", asy
 
     const withWork = await statusLine(fakePi, st, { commits: 2, files: 1 })
     assert.match(withWork, /2 commits, 1 uncommitted file/)
+
+    // zero-zero work must not append "nothing" to the footer status line
+    const idle = await statusLine(fakePi, st, { commits: 0, files: 0 })
+    assert.equal(idle.includes("nothing"), false)
+    assert.equal(idle.includes("2 commits"), false)
+    const unknown = await statusLine(fakePi, st, null)
+    assert.equal(unknown.includes("nothing"), false)
   } finally {
     rmSync(dir, { recursive: true, force: true })
   }
