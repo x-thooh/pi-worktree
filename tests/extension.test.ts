@@ -341,6 +341,26 @@ test("footerLines shows the routed model annotation", () => {
   assert.equal(plain.includes("→"), false, `should not show arrow for a physical model: ${plain}`)
 })
 
+test("footerLines shows the thinking level the way the built-in footer does", () => {
+  const theme = { fg: (_: string, t: string) => t }
+  const st: any = { path: "/wt", branch: "pi/1", base: "main", target: "main", pathSource: "test", createdAt: 0 }
+  const base: any = {
+    sessionManager: { getEntries: () => [], getSessionName: () => undefined },
+    model: { id: "m", provider: "p", reasoning: true },
+    getContextUsage: () => ({ percent: 1.0, contextWindow: 100000, tokens: 1000 }),
+  }
+  const withLevel = footerLines(240, theme, { ...base, thinkingLevel: "high" }, new Map(), st)[1] ?? ""
+  assert.match(withLevel, /m • high/)
+  // built-in: state.thinkingLevel || "off" — a missing level is "thinking off"
+  const missing = footerLines(240, theme, { ...base, thinkingLevel: undefined }, new Map(), st)[1] ?? ""
+  assert.match(missing, /m • thinking off/)
+  const off = footerLines(240, theme, { ...base, thinkingLevel: "off" }, new Map(), st)[1] ?? ""
+  assert.match(off, /m • thinking off/)
+  // a non-reasoning model shows no level at all
+  const noReasoning = footerLines(240, theme, { ...base, model: { ...base.model, reasoning: false } }, new Map(), st)[1] ?? ""
+  assert.equal(noReasoning.includes("•"), false, `non-reasoning model must not show a level: ${noReasoning}`)
+})
+
 test("footerPath shows the worktree and its branch, with ~ for home", () => {
   assert.equal(
     footerPath("/Users/t/.wt/repo-pi-1", "pi/1", null, "/Users/t"),

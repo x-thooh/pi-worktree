@@ -475,11 +475,13 @@ export function footerLines(
   const statsLeft = left.join(" ")
 
   const model = ctx.model?.id ?? "no-model"
-  const level = ctx.model?.reasoning && ctx.thinkingLevel
-    ? ctx.thinkingLevel === "off"
-      ? " • thinking off"
-      : ` • ${ctx.thinkingLevel}`
-    : ""
+  // Mirror the built-in footer: a reasoning model always shows a level, and a
+  // missing one renders as "thinking off" (built-in: state.thinkingLevel || "off").
+  let level = ""
+  if (ctx.model?.reasoning) {
+    const thinking = ctx.thinkingLevel || "off"
+    level = thinking === "off" ? " • thinking off" : ` • ${thinking}`
+  }
   const routed = routedModelOf(ctx)
   const routedNote = routed
     ? ` → ${routed.modelId}${routed.thinkingLevel ? ` • ${routed.thinkingLevel}` : ""}`
