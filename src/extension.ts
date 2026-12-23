@@ -7,7 +7,8 @@
 //      linked worktree, create one branched from the current branch's upstream
 //      (falling back to the remote default branch, then the current branch).
 //      The directory comes from the worktree path template (see README); the
-//      default is <primary worktree>/.worktrees/<sanitized branch>.
+//      default is <repo parent>/.wt/<repo>-<sanitized branch>, a sibling of the
+//      checkout so repo-wide scans and git status never see it.
 //   2. Project hooks from <repo>/.config/wt.toml run during creation, exactly as
 //      they do for a manual `wt switch` — copying local config, trusting mise,
 //      warming the Go module cache, and so on.
@@ -833,7 +834,7 @@ export function unmanagedWorktrees(porcelain: string, managed: Set<string>): Wor
 }
 
 export interface ReapReport {
-  /** What happened (or would happen, in a dry run) per record, oldest record first. */
+  /** What happened (or would happen, in a dry run) per record, in readdirSync order. */
   entries: ReapEntry[]
   /** Branches whose worktree was removed. */
   removed: string[]
@@ -1087,7 +1088,9 @@ export function shouldOfferMerge(work: PendingWork | null, askedFor: string | nu
   return hasWork(work) && workSignature(work) !== askedFor
 }
 
-/** Human summary of pending work, e.g. "2 commits, 3 uncommitted files". */
+/** Human summary of pending work, e.g. "2 commits, 3 uncommitted files".
+ * A zero-zero snapshot renders as "nothing"; only the merge-failure hint uses
+ * that wording now, where it is accurate — the status line filters it out. */
 function describeWork(w: PendingWork): string {
   const parts: string[] = []
   if (w.commits > 0) parts.push(`${w.commits} commit${w.commits === 1 ? "" : "s"}`)
