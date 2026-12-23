@@ -25,7 +25,8 @@
 
 import { existsSync, mkdirSync, readFileSync, readdirSync, unlinkSync, writeFileSync } from "node:fs"
 import { homedir, hostname } from "node:os"
-import { dirname, isAbsolute, join, resolve } from "node:path"
+import { basename, dirname, isAbsolute, join, resolve, sep } from "node:path"
+import { truncateToWidth, visibleWidth } from "@earendil-works/pi-tui"
 import type {
   AgentSettledEvent,
   BeforeAgentStartEvent,
@@ -60,9 +61,11 @@ export interface WorktreeState {
 }
 
 /** Resolved extension configuration (layered: built-in < user < project < env). */
-interface WtWorktreeConfig {
+export interface WtWorktreeConfig {
   /** Path template, or null for the built-in default. */
   worktreePath: string | null
+  /** Where `worktreePath` came from, for diagnostics. */
+  pathSource: string
   /** Run <repo>/.config/wt.toml project hooks during creation (default true). */
   hooks: boolean
   /** Ask before running `wt merge` once the agent settles (default true). */
@@ -150,7 +153,10 @@ function readConfigFile(path: string): Partial<WtWorktreeConfig> | null {
     if (typeof scoped.hooks === "boolean") out.hooks = scoped.hooks
     if (typeof scoped.mergePrompt === "boolean") out.mergePrompt = scoped.mergePrompt
     if (typeof scoped.reap === "boolean") out.reap = scoped.reap
-    if (typeof scoped.createTimeoutMs === "number") out.createTimeoutMs = scoped.createTimeoutMs
+    // A non-positive or NaN timeout would make pi.exec fail immediately.
+    if (typeof scoped.createTimeoutMs === "number" && Number.isFinite(scoped.createTimeoutMs) && scoped.createTimeoutMs > 0) {
+      out.createTimeoutMs = scoped.createTimeoutMs
+    }
     return out
   } catch {
     return null
@@ -162,20 +168,44 @@ async function isGitRepo(pi: ExtensionAPI, cwd: string): Promise<boolean> {
   return (await git(pi, cwd, ["rev-parse", "--git-dir"])).code === 0
 }
 
+// Process-lifetime cache: a cwd's git common dir and primary worktree do not
+// change during a session, but setup, reap, status and every settle ask for them
+// repeatedly. Cleared on session_start so a recreated repo is re-probed.
+const gitLayoutCache = new Map<string, { gitDir: string | null; commonDir: string | null; root: string | null }>()
+
+export function clearGitLayoutCache() {
+  gitLayoutCache.clear()
+}
+
+function cachedLayout(cwd: string) {
+  let hit = gitLayoutCache.get(cwd)
+  if (!hit) {
+    hit = { gitDir: null, commonDir: null, root: null }
+    gitLayoutCache.set(cwd, hit)
+  }
+  return hit
+}
+
 /** Absolute path to this checkout's own git dir (differs from the common dir in a linked worktree). */
 async function gitDir(pi: ExtensionAPI, cwd: string): Promise<string | null> {
+  const cached = cachedLayout(cwd)
+  if (cached.gitDir !== null) return cached.gitDir
   const res = await git(pi, cwd, ["rev-parse", "--path-format=absolute", "--git-dir"])
   if (res.code !== 0) return null
   const dir = res.stdout.trim()
-  return dir ? (isAbsolute(dir) ? dir : resolve(cwd, dir)) : null
+  cached.gitDir = dir ? (isAbsolute(dir) ? dir : resolve(cwd, dir)) : null
+  return cached.gitDir
 }
 
 /** Absolute path to the repo's shared .git directory (works from linked worktrees too). */
 async function gitCommonDir(pi: ExtensionAPI, cwd: string): Promise<string | null> {
+  const cached = cachedLayout(cwd)
+  if (cached.commonDir !== null) return cached.commonDir
   const res = await git(pi, cwd, ["rev-parse", "--path-format=absolute", "--git-common-dir"])
   if (res.code !== 0) return null
   const dir = res.stdout.trim()
-  return dir ? (isAbsolute(dir) ? dir : resolve(cwd, dir)) : null
+  cached.commonDir = dir ? (isAbsolute(dir) ? dir : resolve(cwd, dir)) : null
+  return cached.commonDir
 }
 
 /**
@@ -183,16 +213,21 @@ async function gitCommonDir(pi: ExtensionAPI, cwd: string): Promise<string | nul
  * Derived from the common dir so it is identical from any linked worktree.
  */
 async function primaryWorktree(pi: ExtensionAPI, cwd: string): Promise<string | null> {
+  const cached = cachedLayout(cwd)
+  if (cached.root !== null) return cached.root
   const common = await gitCommonDir(pi, cwd)
   if (common) {
     const base = dirname(common)
     // A bare repo has no working tree; --show-toplevel is the better answer there.
     const check = await git(pi, base, ["rev-parse", "--is-bare-repository"])
-    if (check.code !== 0 || check.stdout.trim() !== "true") return base
+    if (check.code !== 0 || check.stdout.trim() !== "true") {
+      cached.root = base
+      return base
+    }
   }
   const top = await git(pi, cwd, ["rev-parse", "--show-toplevel"])
-  if (top.code === 0 && top.stdout.trim()) return top.stdout.trim()
-  return null
+  cached.root = top.code === 0 && top.stdout.trim() ? top.stdout.trim() : null
+  return cached.root
 }
 
 /** True when cwd is a linked worktree rather than the primary checkout. */
@@ -303,10 +338,148 @@ async function updateStatus(
 ): Promise<void> {
   if (!ctx.hasUI) return
   try {
-    if (!st) ctx.ui.setStatus(STATUS_KEY, undefined)
-    else ctx.ui.setStatus(STATUS_KEY, await statusLine(pi, st, work))
+    if (!st) {
+      ctx.ui.setStatus(STATUS_KEY, undefined)
+      restoreFooter(ctx)
+    } else {
+      ctx.ui.setStatus(STATUS_KEY, await statusLine(pi, st, work))
+    }
+    footerTui?.requestRender()
   } catch {
     // status is cosmetic; never fail the session over it
+  }
+}
+
+// --- Footer -------------------------------------------------------------------
+
+let footerTui: { requestRender(): void } | null = null
+let footerInstalled = false
+
+/** `~`-shortened path with the branch, the same shape pi's built-in footer uses. */
+export function footerPath(path: string, branch: string, sessionName?: string | null, home = homedir()): string {
+  const p = resolve(path)
+  const h = resolve(home)
+  const shown = p === h ? "~" : p.startsWith(h + sep) ? `~${p.slice(h.length)}` : p
+  return `${shown} (${branch})${sessionName ? ` • ${sessionName}` : ""}`
+}
+
+function formatTokens(count: number): string {
+  if (count < 1000) return count.toString()
+  if (count < 10_000) return `${(count / 1000).toFixed(1)}k`
+  if (count < 1_000_000) return `${Math.round(count / 1000)}k`
+  if (count < 10_000_000) return `${(count / 1_000_000).toFixed(1)}M`
+  return `${Math.round(count / 1_000_000)}M`
+}
+
+interface UsageLike {
+  input?: number
+  output?: number
+  cacheRead?: number
+  cacheWrite?: number
+  cost?: { total?: number }
+}
+
+function usageTotals(ctx: ExtensionContext) {
+  const t = { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, cost: 0 }
+  for (const e of ctx.sessionManager.getEntries()) {
+    const u: UsageLike | undefined =
+      e.type === "usage"
+        ? (e as { usage?: UsageLike }).usage
+        : "message" in e
+          ? (e.message as { usage?: UsageLike } | undefined)?.usage
+          : undefined
+    if (!u) continue
+    t.input += u.input ?? 0
+    t.output += u.output ?? 0
+    t.cacheRead += u.cacheRead ?? 0
+    t.cacheWrite += u.cacheWrite ?? 0
+    t.cost += u.cost?.total ?? 0
+  }
+  return t
+}
+
+/** One frame of the footer: worktree path + branch, token stats + model, extension statuses. */
+function footerLines(
+  width: number,
+  theme: { fg(color: string, text: string): string },
+  ctx: ExtensionContext,
+  statuses: ReadonlyMap<string, string>,
+  st: WorktreeState,
+): string[] {
+  const pwd = footerPath(st.path, st.branch, ctx.sessionManager.getSessionName())
+  const lines = [truncateToWidth(theme.fg("dim", pwd), width, theme.fg("dim", "..."))]
+
+  const t = usageTotals(ctx)
+  const left: string[] = []
+  if (t.input) left.push(`↑${formatTokens(t.input)}`)
+  if (t.output) left.push(`↓${formatTokens(t.output)}`)
+  if (t.cacheRead) left.push(`R${formatTokens(t.cacheRead)}`)
+  if (t.cacheWrite) left.push(`W${formatTokens(t.cacheWrite)}`)
+  if (t.cost) left.push(`$${t.cost.toFixed(3)}`)
+  const usage = ctx.getContextUsage()
+  left.push(usage ? `${usage.percent === null ? "?" : usage.percent.toFixed(1)}%/${formatTokens(usage.contextWindow)}` : "?")
+  const statsLeft = left.join(" ")
+
+  const model = ctx.model?.id ?? "no-model"
+  const level = ctx.model?.reasoning && ctx.thinkingLevel
+    ? ctx.thinkingLevel === "off"
+      ? " • thinking off"
+      : ` • ${ctx.thinkingLevel}`
+    : ""
+  const right = `${model}${level}`
+  const pad = width - visibleWidth(statsLeft) - visibleWidth(right)
+  lines.push(theme.fg("dim", pad >= 2 ? statsLeft + " ".repeat(pad) + right : statsLeft))
+
+  const texts = Array.from(statuses.entries())
+    .sort(([a], [b]) => a.localeCompare(b))
+    .map(([, text]) => text.replace(/[\r\n\t]/g, " ").replace(/ +/g, " ").trim())
+  if (texts.length > 0) lines.push(truncateToWidth(texts.join(" "), width, theme.fg("dim", "...")))
+  return lines
+}
+
+/**
+ * Replace the built-in footer with one that names the session's worktree instead
+ * of the primary checkout. pi's footer reads both the path and the branch from
+ * the launch cwd, which is the repo — not where the agent actually works.
+ */
+function installFooter(ctx: ExtensionContext, getState: () => WorktreeState | null): void {
+  if (!ctx.hasUI) return
+  try {
+    ctx.ui.setFooter((tui, theme, footerData) => {
+      footerTui = tui
+      const unsubscribe = footerData.onBranchChange(() => tui.requestRender())
+      return {
+        dispose() {
+          unsubscribe()
+          footerTui = null
+        },
+        invalidate() {},
+        render(width: number): string[] {
+          const st = getState()
+          if (!st) return []
+          try {
+            return footerLines(width, theme, ctx, footerData.getExtensionStatuses(), st)
+          } catch {
+            // a footer must never break the TUI
+            return [truncateToWidth(theme.fg("dim", footerPath(st.path, st.branch)), width, theme.fg("dim", "..."))]
+          }
+        },
+      }
+    })
+    footerInstalled = true
+  } catch {
+    // fail open: keep the built-in footer
+  }
+}
+
+/** Restore pi's own footer, but only if this extension replaced it. */
+function restoreFooter(ctx: ExtensionContext): void {
+  if (!footerInstalled) return
+  footerInstalled = false
+  try {
+    if (ctx.hasUI) ctx.ui.setFooter(undefined)
+  } catch {
+    // fail open
   }
 }
 
@@ -340,22 +513,12 @@ function describeHooks(hooks: ProjectHook[]): string {
 /**
  * Resolve the worktree directory template. Precedence:
  *   env PI_WT_WORKTREE_PATH > <repo>/.pi/wt-worktree.json > ~/.pi/agent/wt-worktree.json > default.
- * Returns the template plus a label describing where it came from.
+ * The file layers were already merged by loadConfig, so nothing is read twice.
  */
-async function resolvePathTemplate(
-  projectRoot: string,
-  config: WtWorktreeConfig,
-): Promise<{ template: string; source: string }> {
+function resolvePathTemplate(config: WtWorktreeConfig): { template: string; source: string } {
   const env = process.env.PI_WT_WORKTREE_PATH?.trim()
   if (env) return { template: env, source: "env PI_WT_WORKTREE_PATH" }
-
-  const project = readConfigFile(join(projectRoot, ".pi", "wt-worktree.json"))?.worktreePath
-  if (project) return { template: project, source: ".pi/wt-worktree.json" }
-
-  const user = readConfigFile(join(homedir(), ".pi", "agent", "wt-worktree.json"))?.worktreePath
-  if (user) return { template: user, source: "~/.pi/agent/wt-worktree.json" }
-
-  if (config.worktreePath) return { template: config.worktreePath, source: "config" }
+  if (config.worktreePath) return { template: config.worktreePath, source: config.pathSource }
   return { template: DEFAULT_PATH_TEMPLATE, source: "default" }
 }
 
@@ -367,7 +530,7 @@ export function worktreePathFor(template: string, projectRoot: string, cwd: stri
     primary_worktree_path: projectRoot,
     repo_parent: parent,
     primary_worktree_parent: parent,
-    repo: projectRoot.split("/").pop() ?? "repo",
+    repo: basename(projectRoot) || "repo",
     branch,
     branch_sanitized: sanitize(branch),
   })
@@ -524,6 +687,149 @@ async function otherSessionWorktrees(pi: ExtensionAPI, cwd: string, sessionId: s
 async function removeWorktree(pi: ExtensionAPI, cwd: string, branch: string) {
   const root = (await primaryWorktree(pi, cwd)) ?? cwd
   return pi.exec("wt", ["remove", branch, "-y", "--format", "json"], { cwd: root, timeout: 120_000 })
+}
+
+// --- Merge lock ---------------------------------------------------------------
+
+const MERGE_LOCK_NAME = "merge.lock"
+
+/** Who holds the repo-wide merge lock, so a second session can name the holder. */
+export interface MergeLockRecord {
+  branch: string
+  pid: number
+  host: string
+  createdAt: number
+}
+
+/**
+ * Take the repo-wide merge lock, because two sessions fast-forwarding the same
+ * target at once would silently lose one merge. A stale holder (dead pid, or a
+ * foreign host past the cutoff) is taken over, the same way reap treats records.
+ * A repo where the lock file cannot be created simply proceeds unlocked.
+ */
+export async function acquireMergeLock(
+  pi: ExtensionAPI,
+  cwd: string,
+  branch: string,
+): Promise<{ ok: true; release: () => void } | { ok: false; holder: MergeLockRecord | null }> {
+  const common = await gitCommonDir(pi, cwd)
+  if (!common) return { ok: true, release: () => {} }
+  const dir = stateDir(common)
+  const file = join(dir, MERGE_LOCK_NAME)
+  try {
+    mkdirSync(dir, { recursive: true })
+  } catch {
+    return { ok: true, release: () => {} }
+  }
+  const mine: MergeLockRecord = { branch, pid: process.pid, host: hostname(), createdAt: Date.now() }
+  const held = (): MergeLockRecord | null => {
+    try {
+      return safeJson<MergeLockRecord>(readFileSync(file, "utf8"))
+    } catch {
+      return null
+    }
+  }
+  const release = () => {
+    try {
+      const cur = held()
+      if (cur && cur.pid === mine.pid && cur.host === mine.host) unlinkSync(file)
+    } catch {
+      // already gone
+    }
+  }
+  try {
+    writeFileSync(file, JSON.stringify(mine), { flag: "wx" })
+    return { ok: true, release }
+  } catch {
+    // EEXIST: somebody holds it, or left a record behind. Decide below.
+  }
+  const holder = held()
+  if (holder && sessionAlive({ pid: holder.pid, host: holder.host, createdAt: holder.createdAt })) {
+    return { ok: false, holder }
+  }
+  // Stale or unreadable: take it over.
+  try {
+    unlinkSync(file)
+    writeFileSync(file, JSON.stringify(mine), { flag: "wx" })
+    return { ok: true, release }
+  } catch {
+    return { ok: false, holder }
+  }
+}
+
+/** Files left in a conflicted state by a failed merge, for the error message. */
+async function conflictedFiles(pi: ExtensionAPI, cwd: string): Promise<string[]> {
+  const res = await git(pi, cwd, ["diff", "--name-only", "--diff-filter=U"])
+  if (res.code !== 0) return []
+  return res.stdout
+    .split("\n")
+    .map((l) => l.trim())
+    .filter(Boolean)
+}
+
+/**
+ * How far a local merge target is behind its remote-tracking upstream.
+ * shortcut: compares against the already-fetched remote ref, no network fetch;
+ * run `git fetch` yourself to refresh the answer.
+ */
+async function targetUpstreamLag(
+  pi: ExtensionAPI,
+  cwd: string,
+  target: string,
+): Promise<{ upstream: string; behind: number } | null> {
+  const up = await git(pi, cwd, ["rev-parse", "--abbrev-ref", "--symbolic-full-name", `${target}@{u}`])
+  if (up.code !== 0 || !up.stdout.trim()) return null
+  const upstream = up.stdout.trim()
+  const cnt = await git(pi, cwd, ["rev-list", "--count", `${target}..${upstream}`])
+  if (cnt.code !== 0) return null
+  const behind = Number.parseInt(cnt.stdout.trim(), 10) || 0
+  return behind > 0 ? { upstream, behind } : null
+}
+
+// --- git worktree list --------------------------------------------------------
+
+export interface WorktreeEntry {
+  path: string
+  branch: string | null
+  bare: boolean
+  detached: boolean
+}
+
+/** Parse `git worktree list --porcelain` into entries. */
+export function parseWorktreeList(porcelain: string): WorktreeEntry[] {
+  const out: WorktreeEntry[] = []
+  let cur: WorktreeEntry | null = null
+  for (const raw of porcelain.split("\n")) {
+    const line = raw.trim()
+    if (!line) {
+      if (cur) out.push(cur)
+      cur = null
+      continue
+    }
+    if (line.startsWith("worktree ")) {
+      cur = { path: line.slice("worktree ".length), branch: null, bare: false, detached: false }
+    } else if (!cur) {
+      continue
+    } else if (line.startsWith("branch ")) {
+      cur.branch = line.slice("branch ".length).replace(/^refs\/heads\//, "")
+    } else if (line === "bare") {
+      cur.bare = true
+    } else if (line === "detached") {
+      cur.detached = true
+    }
+  }
+  if (cur) out.push(cur)
+  return out
+}
+
+/**
+ * Worktrees git knows about that no pi-worktree record owns. The first entry is
+ * the primary checkout, so it is skipped. These are listed, never removed.
+ */
+export function unmanagedWorktrees(porcelain: string, managed: Set<string>): WorktreeEntry[] {
+  return parseWorktreeList(porcelain)
+    .slice(1)
+    .filter((e) => !e.bare && (e.branch === null || !managed.has(e.branch)))
 }
 
 export interface ReapReport {
@@ -789,35 +1095,74 @@ function describeWork(w: PendingWork): string {
   return parts.join(", ") || "nothing"
 }
 
+/** Lines for `/wt-diff`: where the branch stands vs its target, base and upstream. */
+async function diffLines(pi: ExtensionAPI, st: WorktreeState): Promise<string[]> {
+  const lines: string[] = []
+  const lr = await git(pi, st.path, ["rev-list", "--left-right", "--count", `${st.target}...HEAD`])
+  if (lr.code === 0) {
+    const [behind, ahead] = lr.stdout
+      .trim()
+      .split(/\s+/)
+      .map((n) => Number.parseInt(n, 10) || 0)
+    lines.push(`branch       : ${ahead ?? 0} commit(s) ahead of ${st.target}, ${behind ?? 0} behind`)
+  }
+  const base = await git(pi, st.path, ["diff", "--name-only", `${st.base}...HEAD`])
+  if (base.code === 0) {
+    const files = base.stdout.split("\n").filter((l) => l.trim())
+    lines.push(`committed    : ${files.length} file(s) changed vs ${st.base}`)
+  }
+  const work = await pendingWork(pi, st)
+  lines.push(`uncommitted  : ${work ? describeWork(work) : "unknown"}`)
+  const root = (await primaryWorktree(pi, st.path)) ?? st.path
+  const lag = await targetUpstreamLag(pi, root, st.target)
+  lines.push(
+    lag
+      ? `target       : local ${st.target} is ${lag.behind} commit(s) behind ${lag.upstream} (pull before merging)`
+      : `target       : local ${st.target} matches its upstream, or has none`,
+  )
+  return lines
+}
+
+/** Boolean env override: unset/empty means keep the file value. */
+function envFlag(name: string): boolean | null {
+  const v = process.env[name]?.trim().toLowerCase()
+  if (!v) return null
+  return !["0", "false", "no", "off"].includes(v)
+}
+
 /** Resolve config by layering user file, project file, then env overrides. */
-async function loadConfig(pi: ExtensionAPI, cwd: string): Promise<WtWorktreeConfig> {
+export async function loadConfig(pi: ExtensionAPI, cwd: string): Promise<WtWorktreeConfig> {
   const cfg: WtWorktreeConfig = {
     worktreePath: null,
+    pathSource: "default",
     hooks: true,
     mergePrompt: true,
     reap: true,
     createTimeoutMs: DEFAULT_CREATE_TIMEOUT_MS,
   }
   const projectRoot = await primaryWorktree(pi, cwd)
-  const layers = [
-    readConfigFile(join(homedir(), ".pi", "agent", "wt-worktree.json")),
-    projectRoot ? readConfigFile(join(projectRoot, ".pi", "wt-worktree.json")) : null,
+  const layers: Array<{ file: string; cfg: Partial<WtWorktreeConfig> | null }> = [
+    { file: "~/.pi/agent/wt-worktree.json", cfg: readConfigFile(join(homedir(), ".pi", "agent", "wt-worktree.json")) },
+    { file: ".pi/wt-worktree.json", cfg: projectRoot ? readConfigFile(join(projectRoot, ".pi", "wt-worktree.json")) : null },
   ]
-  for (const layer of layers) {
+  for (const { file, cfg: layer } of layers) {
     if (!layer) continue
-    if (layer.worktreePath !== undefined) cfg.worktreePath = layer.worktreePath
+    if (layer.worktreePath !== undefined) {
+      cfg.worktreePath = layer.worktreePath
+      cfg.pathSource = file
+    }
     if (layer.hooks !== undefined) cfg.hooks = layer.hooks
     if (layer.mergePrompt !== undefined) cfg.mergePrompt = layer.mergePrompt
     if (layer.reap !== undefined) cfg.reap = layer.reap
     if (layer.createTimeoutMs !== undefined) cfg.createTimeoutMs = layer.createTimeoutMs
   }
 
-  const envHooks = process.env.PI_WT_WORKTREE_HOOKS?.trim().toLowerCase()
-  if (envHooks) cfg.hooks = !["0", "false", "no", "off"].includes(envHooks)
-  const envPrompt = process.env.PI_WT_WORKTREE_MERGE_PROMPT?.trim().toLowerCase()
-  if (envPrompt) cfg.mergePrompt = !["0", "false", "no", "off"].includes(envPrompt)
-  const envReap = process.env.PI_WT_WORKTREE_REAP?.trim().toLowerCase()
-  if (envReap) cfg.reap = !["0", "false", "no", "off"].includes(envReap)
+  const envHooks = envFlag("PI_WT_WORKTREE_HOOKS")
+  if (envHooks !== null) cfg.hooks = envHooks
+  const envPrompt = envFlag("PI_WT_WORKTREE_MERGE_PROMPT")
+  if (envPrompt !== null) cfg.mergePrompt = envPrompt
+  const envReap = envFlag("PI_WT_WORKTREE_REAP")
+  if (envReap !== null) cfg.reap = envReap
   const envTimeout = Number.parseInt(process.env.PI_WT_WORKTREE_TIMEOUT_MS ?? "", 10)
   if (Number.isFinite(envTimeout) && envTimeout > 0) cfg.createTimeoutMs = envTimeout
 
@@ -894,7 +1239,7 @@ async function setup(
   }
 
   const branch = makeBranchName()
-  const { template, source } = await resolvePathTemplate(projectRoot, config)
+  const { template, source } = resolvePathTemplate(config)
   const path = worktreePathFor(template, projectRoot, cwd, branch)
 
   // Project hooks are part of creation: without them the new worktree has no
@@ -994,6 +1339,15 @@ async function doMerge(
   }
 
   setMerging(true)
+  const lock = await acquireMergeLock(pi, ctx.cwd, st.branch)
+  if (!lock.ok) {
+    setMerging(false)
+    const who = lock.holder
+      ? `${lock.holder.branch} (pid ${lock.holder.pid}, host ${lock.holder.host})`
+      : "another session"
+    notify(ctx, `pi-worktree: merge already running for this repo: ${who} — nothing merged, try again when it finishes`, "warning")
+    return
+  }
   try {
     // target is explicit so a non-default base (e.g. origin/feature-x) merges back to feature-x.
     const res = await pi.exec(
@@ -1012,15 +1366,19 @@ async function doMerge(
       await removeState(pi, ctx.cwd, session.sessionId)
       await updateStatus(ctx, pi, null)
     } else {
-      notify(
-        ctx,
-        `pi-worktree: wt merge failed: ${firstLine(res.stderr) || firstLine(res.stdout) || "unknown error"}`,
-        "error",
-      )
+      const why = firstLine(res.stderr) || firstLine(res.stdout) || "unknown error"
+      const conflicts = await conflictedFiles(pi, st.path)
+      const hint =
+        conflicts.length > 0
+          ? `\nconflicted files (${conflicts.length}): ${conflicts.slice(0, 10).join(", ")}${conflicts.length > 10 ? ", …" : ""}` +
+            `\nresolve them in ${st.path} (edit, git add), commit, then run /wt-merge again — or drop the branch with: wt remove ${st.branch}`
+          : `\nworktree and branch "${st.branch}" are kept; check /wt-diff, then retry /wt-merge`
+      notify(ctx, `pi-worktree: wt merge failed: ${why}${hint}`, "error")
     }
   } catch (err) {
     notify(ctx, `pi-worktree: merge error: ${err instanceof Error ? err.message : String(err)}`, "error")
   } finally {
+    lock.release()
     setMerging(false)
   }
 }
@@ -1039,10 +1397,16 @@ async function askMerge(
   const work = await pendingWork(pi, st)
   const detail = work ? describeWork(work) : "unknown changes"
   const baseLabel = await refLabel(pi, st.path, st.base, st.baseIsRemote)
+  const root = (await primaryWorktree(pi, st.path)) ?? st.path
+  const lag = await targetUpstreamLag(pi, root, st.target)
+  const lagNote = lag
+    ? ` Warning: local "${st.target}" is ${lag.behind} commit(s) behind ${lag.upstream} — pull first or the merge lands on the old tip.`
+    : ""
   const ok = await ctx.ui.confirm(
     "wt merge?",
     `Merge local branch "${st.branch}" into local branch "${st.target}"? (${detail}; base ${baseLabel}) ` +
-      "This squashes + rebases + fast-forwards the local target, then removes the worktree.",
+      "This squashes + rebases + fast-forwards the local target, then removes the worktree." +
+      lagNote,
   )
   if (ok) {
     await doMerge(pi, ctx, session, st, setState, setMerging)
@@ -1085,6 +1449,7 @@ export default async function (pi: ExtensionAPI) {
 
   pi.on("session_start", async (event: SessionStartEvent, ctx: ExtensionContext) => {
     try {
+      clearGitLayoutCache()
       try {
         session.sessionId = ctx.sessionManager.getSessionId()
       } catch {
@@ -1092,13 +1457,18 @@ export default async function (pi: ExtensionAPI) {
       }
       if (event.reason === "startup") {
         await setup(pi, ctx, session, setState)
-        return
+      } else {
+        // reload/new/resume/fork: re-attach to the persisted worktree so the merge
+        // prompt (and /wt-merge) keep working after a /reload rebuilds this module.
+        const st = await readState(pi, ctx.cwd, session.sessionId)
+        setState(st && worktreeExists(st) ? st : null)
+        await updateStatus(ctx, pi, state)
       }
-      // reload/new/resume/fork: re-attach to the persisted worktree so the merge
-      // prompt (and /wt-merge) keep working after a /reload rebuilds this module.
-      const st = await readState(pi, ctx.cwd, session.sessionId)
-      setState(st && worktreeExists(st) ? st : null)
-      await updateStatus(ctx, pi, state)
+      // The footer names the worktree this session works in, not the checkout pi
+      // was launched from, so install it whenever there is one and restore pi's
+      // own footer otherwise.
+      if (state) installFooter(ctx, () => state)
+      else restoreFooter(ctx)
     } catch (err) {
       console.error("[pi-worktree] session_start error:", err)
     }
@@ -1144,6 +1514,8 @@ export default async function (pi: ExtensionAPI) {
       }
       emptyNotified = false
       if (!ctx.hasUI) return
+      // mergePrompt=false keeps the worktree and the status line but never interrupts.
+      if (!(await loadConfig(pi, ctx.cwd)).mergePrompt) return
       if (!shouldOfferMerge(work, askedFor)) return // already offered exactly this much
       askedFor = workSignature(work)
       await askMerge(pi, ctx, session, state, setState, setMerging)
@@ -1206,6 +1578,20 @@ export default async function (pi: ExtensionAPI) {
       const report = await reapAbandoned(pi, ctx.cwd, session.sessionId, { dryRun: !apply })
       const lines = describeReapEntries(report, !apply).filter((l) => !l.startsWith("in use"))
       if (state) lines.push(`in use  ${state.branch}  (this session, never touched)`)
+      // Worktrees git knows about but no record owns: listed, never removed.
+      const common = await gitCommonDir(pi, ctx.cwd)
+      const managed = new Set(
+        (common ? listStates(common) : [])
+          .map(({ st }) => st?.branch)
+          .filter((b): b is string => typeof b === "string"),
+      )
+      if (state) managed.add(state.branch)
+      const wtList = await git(pi, ctx.cwd, ["worktree", "list", "--porcelain"])
+      if (wtList.code === 0) {
+        for (const e of unmanagedWorktrees(wtList.stdout, managed)) {
+          lines.push(`unmanaged  ${e.branch ?? "(detached)"}  (${e.path}) — not created by pi-worktree, never removed`)
+        }
+      }
       if (lines.length === 0) {
         notify(ctx, "pi-worktree: nothing to reclaim", "info")
         return
@@ -1218,6 +1604,17 @@ export default async function (pi: ExtensionAPI) {
         ].join("\n"),
         "info",
       )
+    },
+  })
+
+  pi.registerCommand("wt-diff", {
+    description: "Summarize the worktree branch against its merge target and upstream",
+    handler: async (_args: string, ctx: ExtensionCommandContext) => {
+      if (!state) {
+        notify(ctx, "pi-worktree: no active worktree", "info")
+        return
+      }
+      notify(ctx, ["pi-worktree: diff", ...(await diffLines(pi, state))].join("\n"), "info")
     },
   })
 

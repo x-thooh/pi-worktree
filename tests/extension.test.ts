@@ -1,17 +1,20 @@
 // Tests for the pure helpers and the pending-work probe. Run with `bun run test`.
 import assert from "node:assert/strict"
 import { execFileSync } from "node:child_process"
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs"
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { test } from "node:test"
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent"
 import {
+  acquireMergeLock,
   buildSection,
   defaultPidProbe,
   describeReapEntries,
+  footerPath,
   hasWork,
   isBaseline,
+  loadConfig,
   parseStatus,
   pendingWork,
   reapDecision,
@@ -21,6 +24,7 @@ import {
   sessionAlive,
   shouldOfferMerge,
   statusLine,
+  unmanagedWorktrees,
   workSignature,
   worktreePathFor,
 } from "../src/extension.ts"
@@ -70,6 +74,41 @@ test("worktreePathFor resolves relative templates against the cwd", () => {
     "/repo/.worktrees/pi-1",
   )
   assert.equal(worktreePathFor("../wt/{{ branch | sanitize }}", "/repo", "/repo", "pi/1"), "/wt/pi-1")
+  // trailing slash must not leave the repo name empty
+  assert.equal(worktreePathFor("{{ repo_parent }}/.wt/{{ repo }}", "/src/repo/", "/src/repo", "pi/1"), "/src/.wt/repo")
+})
+
+test("loadConfig layers project file over user file and env over both", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "pi-worktree-cfg-"))
+  const git = (...args: string[]) => execFileSync("git", args, { cwd: dir, encoding: "utf8", stdio: "pipe" })
+  const saved = { ...process.env }
+  try {
+    git("init", "-q", "-b", "main", ".")
+    mkdirSync(join(dir, ".pi"), { recursive: true })
+    writeFileSync(
+      join(dir, ".pi", "wt-worktree.json"),
+      JSON.stringify({ worktreePath: "/from/project/{{ branch | sanitize }}", mergePrompt: false, createTimeoutMs: -5 }),
+    )
+    const cfg = await loadConfig(fakePi, dir)
+    assert.equal(cfg.worktreePath, "/from/project/{{ branch | sanitize }}")
+    assert.equal(cfg.pathSource, ".pi/wt-worktree.json")
+    assert.equal(cfg.mergePrompt, false)
+    assert.equal(cfg.createTimeoutMs, 900_000) // a negative value is ignored, not applied
+
+    process.env.PI_WT_WORKTREE_MERGE_PROMPT = "1"
+    process.env.PI_WT_WORKTREE_REAP = "off"
+    process.env.PI_WT_WORKTREE_TIMEOUT_MS = "1234"
+    const env = await loadConfig(fakePi, dir)
+    assert.equal(env.mergePrompt, true)
+    assert.equal(env.reap, false)
+    assert.equal(env.createTimeoutMs, 1234)
+  } finally {
+    for (const k of ["PI_WT_WORKTREE_MERGE_PROMPT", "PI_WT_WORKTREE_REAP", "PI_WT_WORKTREE_TIMEOUT_MS"]) {
+      if (saved[k] === undefined) delete process.env[k]
+      else process.env[k] = saved[k]
+    }
+    rmSync(dir, { recursive: true, force: true })
+  }
 })
 
 test("pendingWork counts commits ahead of base and uncommitted files", async () => {
@@ -201,6 +240,68 @@ test("buildSection states the role of the branch, the base and the target", () =
   st.base = "feature/lr/4.3.8.2"
   st.target = "feature/lr/4.3.8.2"
   assert.match(buildSection(st), /Base: feature\/lr\/4\.3\.8\.2, a local branch/)
+})
+
+test("footerPath shows the worktree and its branch, with ~ for home", () => {
+  assert.equal(
+    footerPath("/Users/t/.wt/repo-pi-1", "pi/1", null, "/Users/t"),
+    "~/.wt/repo-pi-1 (pi/1)",
+  )
+  assert.equal(
+    footerPath("/Users/t/.wt/repo-pi-1", "pi/1", "my task", "/Users/t"),
+    "~/.wt/repo-pi-1 (pi/1) • my task",
+  )
+  // outside home stays absolute, and a sibling prefix is not mistaken for home
+  assert.equal(footerPath("/opt/repo", "pi/1", null, "/Users/t"), "/opt/repo (pi/1)")
+  assert.equal(footerPath("/Users/t2/repo", "pi/1", null, "/Users/t"), "/Users/t2/repo (pi/1)")
+})
+
+test("the merge lock is exclusive and freed on release", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "pi-worktree-lock-"))
+  const git = (...args: string[]) => execFileSync("git", args, { cwd: dir, encoding: "utf8", stdio: "pipe" })
+  try {
+    git("init", "-q", "-b", "main", ".")
+    const first = await acquireMergeLock(fakePi, dir, "pi/a")
+    assert.equal(first.ok, true)
+    const second = await acquireMergeLock(fakePi, dir, "pi/b")
+    assert.equal(second.ok, false)
+    if (second.ok === false) assert.equal(second.holder?.branch, "pi/a")
+    if (first.ok) first.release()
+    const third = await acquireMergeLock(fakePi, dir, "pi/b")
+    assert.equal(third.ok, true)
+    if (third.ok) third.release()
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test("unmanagedWorktrees lists worktrees without a pi-worktree record", () => {
+  const porcelain = [
+    "worktree /src/repo",
+    "HEAD abc",
+    "branch refs/heads/main",
+    "",
+    "worktree /src/.wt/repo-pi-1",
+    "HEAD def",
+    "branch refs/heads/pi/1",
+    "",
+    "worktree /src/.wt/hand-made",
+    "HEAD ghi",
+    "branch refs/heads/experiment",
+    "",
+    "worktree /src/.wt/detached",
+    "HEAD jkl",
+    "detached",
+    "",
+  ].join("\n")
+  const un = unmanagedWorktrees(porcelain, new Set(["pi/1"]))
+  assert.deepEqual(
+    un.map((e) => [e.branch, e.path]),
+    [
+      ["experiment", "/src/.wt/hand-made"],
+      [null, "/src/.wt/detached"],
+    ],
+  )
 })
 
 test("the merge question returns when the pending work grows", () => {

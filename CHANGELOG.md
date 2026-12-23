@@ -1,5 +1,28 @@
 # Changelog
 
+## [Unreleased]
+
+- The footer's first line now names the session's worktree and its branch instead
+  of the launch checkout, which never changes. Token stats, model and extension
+  statuses are unchanged; without a worktree the built-in footer stays.
+- `mergePrompt` is honoured: `false` (config or `PI_WT_WORKTREE_MERGE_PROMPT=0`)
+  keeps the worktree and status line but never asks to merge.
+- Merging takes a repo-wide lock (`<git-common-dir>/pi-worktree/merge.lock`) so
+  two sessions cannot fast-forward the same target at once; a dead holder's lock
+  is taken over, and the warning names the branch and PID that hold it.
+- A failed `wt merge` now lists the conflicted files and what to do next instead
+  of only repeating wt's first error line.
+- The merge dialog warns when the local target is behind its upstream (already
+  fetched refs only, no network fetch).
+- New `/wt-diff`: branch ahead/behind its target, files changed vs base,
+  uncommitted work, and target vs upstream.
+- `/wt-clean` also lists worktrees git knows about that no pi-worktree record
+  owns; they are listed only, never removed.
+- Git layout lookups (git dir, common dir, primary worktree) are cached per cwd
+  for the session instead of re-running `git rev-parse` on every status refresh.
+- Config hardening: the user/project config files are read once per call, and a
+  non-positive `createTimeoutMs` is ignored instead of passed to `pi.exec`.
+
 ## [0.4.0]
 
 Breaking, for the default directory only — set `worktreePath` explicitly to keep

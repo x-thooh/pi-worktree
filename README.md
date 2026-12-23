@@ -51,10 +51,23 @@ and updates over SSH with no proxy:
 | Command | Effect |
 | --- | --- |
 | `/wt-status` | Local branch, worktree path, base ref, merge target, pending work |
+| `/wt-diff` | Branch ahead/behind its target, files changed vs base, uncommitted work, target vs upstream |
 | `/wt-merge` | Merge the worktree branch back into its target branch now |
 | `/wt-clean` | List leftover worktrees with a verdict each; `--apply` reclaims them |
 
 ## Reading the status
+
+The footer's first line names the session's worktree, not the checkout Pi was
+launched from — Pi's built-in footer reads both the path and the branch from the
+launch cwd, which never changes after the worktree is created:
+
+```text
+~/.wt/pi-worktree-pi-20261115-130108-ysgo (pi/20261115-130108-ysgo)
+```
+
+The token stats, model and extension-status lines below it are unchanged. When a
+session has no worktree (not a repo, or Pi started inside a linked worktree) the
+built-in footer stays in place.
 
 Every ref is labelled with its role, because three different branches are in play:
 
