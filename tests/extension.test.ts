@@ -14,6 +14,7 @@ import {
   describeReapEntries,
   footerLines,
   footerPath,
+  routedModelOf,
   hasWork,
   isBaseline,
   loadConfig,
@@ -291,6 +292,53 @@ test("cachedConfig reads the config files once per session", async () => {
   } finally {
     rmSync(dir, { recursive: true, force: true })
   }
+})
+
+test("routedModelOf resolves the physical model of a virtual selection", () => {
+  const ctx: any = {
+    model: { id: "virtual", provider: "p", api: "pi-virtual", reasoning: true },
+    thinkingLevel: "high",
+    sessionManager: {
+      getEntries: () => [
+        { type: "message", message: { role: "assistant", model: "old-model", stopReason: "stop" } },
+        { type: "message", message: { role: "assistant", model: "real-model", stopReason: "stop", thinkingLevel: "high" } },
+        // a failed request keeps the virtual model on its message and must be skipped
+        { type: "message", message: { role: "assistant", model: "virtual", stopReason: "error" } },
+      ],
+    },
+  }
+  assert.deepEqual(routedModelOf(ctx), { modelId: "real-model", thinkingLevel: "high" })
+
+  // A physical model selection never routes, even when responses exist.
+  const physical: any = { ...ctx, model: { id: "real-model", provider: "p", api: "anthropic-messages", reasoning: true } }
+  assert.equal(routedModelOf(physical), null)
+
+  // No successful response yet: nothing to show.
+  const fresh: any = { ...ctx, sessionManager: { getEntries: () => [] } }
+  assert.equal(routedModelOf(fresh), null)
+})
+
+test("footerLines shows the routed model annotation", () => {
+  const ctx: any = {
+    sessionManager: {
+      getEntries: () => [
+        { type: "message", message: { role: "assistant", model: "real-model", stopReason: "stop", thinkingLevel: "low" } },
+      ],
+      getSessionName: () => undefined,
+    },
+    model: { id: "virtual", provider: "p", api: "pi-virtual", reasoning: true },
+    thinkingLevel: "high",
+    getContextUsage: () => ({ percent: 1.0, contextWindow: 100000, tokens: 1000 }),
+  }
+  const theme = { fg: (_: string, t: string) => t }
+  const st: any = { path: "/wt", branch: "pi/1", base: "main", target: "main", pathSource: "test", createdAt: 0 }
+  const lines = footerLines(240, theme, ctx, new Map(), st)
+  const stats = lines[1] ?? ""
+  assert.match(stats, /→ real-model/, `routed model annotation absent: ${stats}`)
+
+  const physical: any = { ...ctx, model: { ...ctx.model, api: "anthropic-messages" } }
+  const plain = footerLines(240, theme, physical, new Map(), st)[1] ?? ""
+  assert.equal(plain.includes("→"), false, `should not show arrow for a physical model: ${plain}`)
 })
 
 test("footerPath shows the worktree and its branch, with ~ for home", () => {

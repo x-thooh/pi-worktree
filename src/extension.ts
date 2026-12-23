@@ -415,6 +415,43 @@ function usageTotals(ctx: ExtensionContext) {
   return t
 }
 
+interface AssistantLike {
+  role?: string
+  stopReason?: string
+  model?: string
+  thinkingLevel?: string
+}
+
+/**
+ * Physical model of the latest successful response, read the same way pi's
+ * built-in footer derives it: a virtual selection routes each request and the
+ * response names the physical model; errored or aborted responses are skipped.
+ */
+export function lastResponseRoute(entries: readonly unknown[]): { modelId: string; thinkingLevel?: string } | null {
+  for (let i = entries.length - 1; i >= 0; i--) {
+    const e = entries[i] as { type?: string; message?: AssistantLike } | null
+    const m = e?.message
+    if (!m || m.role !== "assistant") continue
+    if (m.stopReason === "error" || m.stopReason === "aborted") continue
+    if (!m.model) return null
+    return { modelId: m.model, thinkingLevel: m.thinkingLevel }
+  }
+  return null
+}
+
+/** API id of virtual catalog entries; a model with this api routes each request. */
+const VIRTUAL_MODEL_API = "pi-virtual"
+
+/**
+ * Under a virtual-model selection, the physical model and thinking level of the
+ * latest successful response — mirroring `session.routedModel` of pi's own footer
+ * (which extensions cannot reach: ExtensionContext exposes only `model`).
+ */
+export function routedModelOf(ctx: ExtensionContext): { modelId: string; thinkingLevel?: string } | null {
+  if (ctx.model?.api !== VIRTUAL_MODEL_API) return null
+  return lastResponseRoute(ctx.sessionManager.getEntries())
+}
+
 /** One frame of the footer: worktree path + branch, token stats + model, extension statuses. */
 export function footerLines(
   width: number,
@@ -443,7 +480,11 @@ export function footerLines(
       ? " • thinking off"
       : ` • ${ctx.thinkingLevel}`
     : ""
-  const right = `${model}${level}`
+  const routed = routedModelOf(ctx)
+  const routedNote = routed
+    ? ` → ${routed.modelId}${routed.thinkingLevel ? ` • ${routed.thinkingLevel}` : ""}`
+    : ""
+  const right = `${model}${level}${routedNote}`
   const pad = width - visibleWidth(statsLeft) - visibleWidth(right)
   lines.push(theme.fg("dim", pad >= 2 ? statsLeft + " ".repeat(pad) + right : statsLeft))
 
