@@ -1533,6 +1533,7 @@ export default async function (pi: ExtensionAPI) {
       if (!worktreeExists(st)) {
         await removeState(pi, ctx.cwd, session.sessionId)
         setState(null)
+        restoreFooter(ctx)
         return
       }
       const config = await loadConfig(pi, ctx.cwd)
@@ -1546,6 +1547,7 @@ export default async function (pi: ExtensionAPI) {
       if (res.code !== 0) return // record stays; the next startup retries
       await removeState(pi, ctx.cwd, session.sessionId)
       setState(null)
+      restoreFooter(ctx)
     } catch (err) {
       console.error("[pi-worktree] session_shutdown error:", err)
     }
