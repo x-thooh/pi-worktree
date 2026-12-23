@@ -383,8 +383,10 @@ interface UsageLike {
 function usageTotals(ctx: ExtensionContext) {
   const t = { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, cost: 0 }
   for (const e of ctx.sessionManager.getEntries()) {
+    // usage, compaction and branch_summary entries all carry a top-level usage;
+    // message entries carry it on the message itself.
     const u: UsageLike | undefined =
-      e.type === "usage"
+      e.type === "usage" || e.type === "compaction" || e.type === "branch_summary"
         ? (e as { usage?: UsageLike }).usage
         : "message" in e
           ? (e.message as { usage?: UsageLike } | undefined)?.usage
@@ -400,7 +402,7 @@ function usageTotals(ctx: ExtensionContext) {
 }
 
 /** One frame of the footer: worktree path + branch, token stats + model, extension statuses. */
-function footerLines(
+export function footerLines(
   width: number,
   theme: { fg(color: string, text: string): string },
   ctx: ExtensionContext,

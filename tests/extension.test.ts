@@ -11,6 +11,7 @@ import {
   buildSection,
   defaultPidProbe,
   describeReapEntries,
+  footerLines,
   footerPath,
   hasWork,
   isBaseline,
@@ -247,6 +248,28 @@ test("buildSection states the role of the branch, the base and the target", () =
   st.base = "feature/lr/4.3.8.2"
   st.target = "feature/lr/4.3.8.2"
   assert.match(buildSection(st), /Base: feature\/lr\/4\.3\.8\.2, a local branch/)
+})
+
+test("footerLines includes compaction and branch_summary usage", () => {
+  // The footer's usageTotals must count every entry type the pi runtime emits;
+  // sessions that were compacted otherwise show near-zero token counts.
+  const entries = [
+    { type: "message", message: { role: "assistant", usage: { input: 100, output: 50, cacheRead: 0, cacheWrite: 0, cost: { total: 0.001 } } } },
+    { type: "compaction", usage: { input: 500, output: 200, cacheRead: 10, cacheWrite: 5, cost: { total: 0.01 } } },
+    { type: "branch_summary", usage: { input: 300, output: 100, cacheRead: 0, cacheWrite: 0, cost: { total: 0.005 } } },
+  ]
+  const ctx: any = {
+    sessionManager: { getEntries: () => entries, getSessionName: () => undefined },
+    model: { id: "m", provider: "p", reasoning: false },
+    thinkingLevel: undefined,
+    getContextUsage: () => ({ percent: 5.0, contextWindow: 100000, tokens: 5000 }),
+  }
+  const theme = { fg: (_: string, t: string) => t }
+  const st: any = { path: "/wt", branch: "pi/1", base: "main", target: "main", pathSource: "test", createdAt: 0 }
+  const lines = footerLines(240, theme, ctx, new Map(), st)
+  const stats = lines[1] ?? ""
+  assert.match(stats, /↑900/, `line2 should count input from all entry types: ${stats}`)
+  assert.match(stats, /↓350/, `line2 should count output from all entry types: ${stats}`)
 })
 
 test("footerPath shows the worktree and its branch, with ~ for home", () => {
