@@ -169,27 +169,43 @@ async function isGitRepo(pi: ExtensionAPI, cwd: string): Promise<boolean> {
   return (await git(pi, cwd, ["rev-parse", "--git-dir"])).code === 0
 }
 
-// Process-lifetime cache: a cwd's git common dir and primary worktree do not
-// change during a session, but setup, reap, status and every settle ask for them
-// repeatedly. Cleared on session_start so a recreated repo is re-probed.
-const gitLayoutCache = new Map<string, { gitDir: string | null; commonDir: string | null; root: string | null }>()
-
-export function clearGitLayoutCache() {
-  gitLayoutCache.clear()
+// Per-instance mutable state lives on the pi object (see instanceState): the
+// git layout cache — a cwd's git dir / common dir / primary worktree do not
+// change during a session, yet setup, reap, status and every settle ask for
+// them — plus the footer takeover flag and the tui handle.
+interface WtInstanceState {
+  layout: Map<string, { gitDir: string | null; commonDir: string | null; root: string | null }>
+  footerInstalled: boolean
+  footerTui: { requestRender(): void } | null
 }
 
-function cachedLayout(cwd: string) {
-  let hit = gitLayoutCache.get(cwd)
+// SAFETY: pi is the per-session runtime object this extension instance was
+// registered with; stashing private state on it keeps two instances in one
+// process from sharing mutable module-level state.
+function instanceState(pi: ExtensionAPI): WtInstanceState {
+  const holder = pi as ExtensionAPI & { __wtWorktreeState?: WtInstanceState }
+  holder.__wtWorktreeState ??= { layout: new Map(), footerInstalled: false, footerTui: null }
+  return holder.__wtWorktreeState
+}
+
+/** Clear the git layout cache for this instance so a recreated repo is re-probed. */
+function clearGitLayoutCache(pi: ExtensionAPI): void {
+  instanceState(pi).layout.clear()
+}
+
+function cachedLayout(pi: ExtensionAPI, cwd: string) {
+  const layout = instanceState(pi).layout
+  let hit = layout.get(cwd)
   if (!hit) {
     hit = { gitDir: null, commonDir: null, root: null }
-    gitLayoutCache.set(cwd, hit)
+    layout.set(cwd, hit)
   }
   return hit
 }
 
 /** Absolute path to this checkout's own git dir (differs from the common dir in a linked worktree). */
 async function gitDir(pi: ExtensionAPI, cwd: string): Promise<string | null> {
-  const cached = cachedLayout(cwd)
+  const cached = cachedLayout(pi, cwd)
   if (cached.gitDir !== null) return cached.gitDir
   const res = await git(pi, cwd, ["rev-parse", "--path-format=absolute", "--git-dir"])
   if (res.code !== 0) return null
@@ -200,7 +216,7 @@ async function gitDir(pi: ExtensionAPI, cwd: string): Promise<string | null> {
 
 /** Absolute path to the repo's shared .git directory (works from linked worktrees too). */
 async function gitCommonDir(pi: ExtensionAPI, cwd: string): Promise<string | null> {
-  const cached = cachedLayout(cwd)
+  const cached = cachedLayout(pi, cwd)
   if (cached.commonDir !== null) return cached.commonDir
   const res = await git(pi, cwd, ["rev-parse", "--path-format=absolute", "--git-common-dir"])
   if (res.code !== 0) return null
@@ -214,7 +230,7 @@ async function gitCommonDir(pi: ExtensionAPI, cwd: string): Promise<string | nul
  * Derived from the common dir so it is identical from any linked worktree.
  */
 async function primaryWorktree(pi: ExtensionAPI, cwd: string): Promise<string | null> {
-  const cached = cachedLayout(cwd)
+  const cached = cachedLayout(pi, cwd)
   if (cached.root !== null) return cached.root
   const common = await gitCommonDir(pi, cwd)
   if (common) {
@@ -341,21 +357,17 @@ async function updateStatus(
   try {
     if (!st) {
       ctx.ui.setStatus(STATUS_KEY, undefined)
-      restoreFooter(ctx)
+      restoreFooter(pi, ctx)
     } else {
       ctx.ui.setStatus(STATUS_KEY, await statusLine(pi, st, work))
     }
-    footerTui?.requestRender()
+    instanceState(pi).footerTui?.requestRender()
   } catch {
     // status is cosmetic; never fail the session over it
   }
 }
 
 // --- Footer -------------------------------------------------------------------
-
-let footerTui: { requestRender(): void } | null = null
-let footerInstalled = false
-
 /** `~`-shortened path with the branch, the same shape pi's built-in footer uses. */
 export function footerPath(path: string, branch: string, sessionName?: string | null, home = homedir()): string {
   const p = resolve(path)
@@ -445,16 +457,16 @@ export function footerLines(
  * of the primary checkout. pi's footer reads both the path and the branch from
  * the launch cwd, which is the repo — not where the agent actually works.
  */
-function installFooter(ctx: ExtensionContext, getState: () => WorktreeState | null): void {
+function installFooter(pi: ExtensionAPI, ctx: ExtensionContext, getState: () => WorktreeState | null): void {
   if (!ctx.hasUI) return
   try {
     ctx.ui.setFooter((tui, theme, footerData) => {
-      footerTui = tui
+      instanceState(pi).footerTui = tui
       const unsubscribe = footerData.onBranchChange(() => tui.requestRender())
       return {
         dispose() {
           unsubscribe()
-          footerTui = null
+          instanceState(pi).footerTui = null
         },
         invalidate() {},
         render(width: number): string[] {
@@ -469,16 +481,16 @@ function installFooter(ctx: ExtensionContext, getState: () => WorktreeState | nu
         },
       }
     })
-    footerInstalled = true
+    instanceState(pi).footerInstalled = true
   } catch {
     // fail open: keep the built-in footer
   }
 }
 
 /** Restore pi's own footer, but only if this extension replaced it. */
-function restoreFooter(ctx: ExtensionContext): void {
-  if (!footerInstalled) return
-  footerInstalled = false
+function restoreFooter(pi: ExtensionAPI, ctx: ExtensionContext): void {
+  if (!instanceState(pi).footerInstalled) return
+  instanceState(pi).footerInstalled = false
   try {
     if (ctx.hasUI) ctx.ui.setFooter(undefined)
   } catch {
@@ -1454,7 +1466,7 @@ export default async function (pi: ExtensionAPI) {
 
   pi.on("session_start", async (event: SessionStartEvent, ctx: ExtensionContext) => {
     try {
-      clearGitLayoutCache()
+      clearGitLayoutCache(pi)
       try {
         session.sessionId = ctx.sessionManager.getSessionId()
       } catch {
@@ -1472,8 +1484,8 @@ export default async function (pi: ExtensionAPI) {
       // The footer names the worktree this session works in, not the checkout pi
       // was launched from, so install it whenever there is one and restore pi's
       // own footer otherwise.
-      if (state) installFooter(ctx, () => state)
-      else restoreFooter(ctx)
+      if (state) installFooter(pi, ctx, () => state)
+      else restoreFooter(pi, ctx)
     } catch (err) {
       console.error("[pi-worktree] session_start error:", err)
     }
@@ -1538,7 +1550,7 @@ export default async function (pi: ExtensionAPI) {
       if (!worktreeExists(st)) {
         await removeState(pi, ctx.cwd, session.sessionId)
         setState(null)
-        restoreFooter(ctx)
+        restoreFooter(pi, ctx)
         return
       }
       const config = await loadConfig(pi, ctx.cwd)
@@ -1552,7 +1564,7 @@ export default async function (pi: ExtensionAPI) {
       if (res.code !== 0) return // record stays; the next startup retries
       await removeState(pi, ctx.cwd, session.sessionId)
       setState(null)
-      restoreFooter(ctx)
+      restoreFooter(pi, ctx)
     } catch (err) {
       console.error("[pi-worktree] session_shutdown error:", err)
     }
