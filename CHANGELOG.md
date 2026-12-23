@@ -1,6 +1,6 @@
 # Changelog
 
-## [Unreleased]
+## [0.5.0]
 
 - The footer's first line now names the session's worktree and its branch instead
   of the launch checkout, which never changes. Token stats, model and extension
