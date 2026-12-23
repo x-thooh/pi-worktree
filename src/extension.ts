@@ -808,6 +808,10 @@ export async function acquireMergeLock(
     return { ok: false, holder }
   }
   // Stale or unreadable: take it over.
+  // WHY: the unlink + wx-write take-over races another process doing the same,
+  // but the loser's wx write fails and it reports {ok:false} instead of merging,
+  // so the worst case is a harmless refusal, never two concurrent merges. An
+  // atomic link-rename would close the window; not worth it at pi concurrency.
   try {
     unlinkSync(file)
     writeFileSync(file, JSON.stringify(mine), { flag: "wx" })
