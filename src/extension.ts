@@ -177,6 +177,8 @@ interface WtInstanceState {
   layout: Map<string, { gitDir: string | null; commonDir: string | null; root: string | null }>
   footerInstalled: boolean
   footerTui: { requestRender(): void } | null
+  /** Config snapshot per cwd; one file read per session instead of per settle. */
+  config: { cwd: string; cfg: WtWorktreeConfig } | null
 }
 
 // SAFETY: pi is the per-session runtime object this extension instance was
@@ -184,7 +186,7 @@ interface WtInstanceState {
 // process from sharing mutable module-level state.
 function instanceState(pi: ExtensionAPI): WtInstanceState {
   const holder = pi as ExtensionAPI & { __wtWorktreeState?: WtInstanceState }
-  holder.__wtWorktreeState ??= { layout: new Map(), footerInstalled: false, footerTui: null }
+  holder.__wtWorktreeState ??= { layout: new Map(), footerInstalled: false, footerTui: null, config: null }
   return holder.__wtWorktreeState
 }
 
@@ -1186,6 +1188,13 @@ export async function loadConfig(pi: ExtensionAPI, cwd: string): Promise<WtWorkt
   return cfg
 }
 
+/** Resolved config for this session, read from disk once and then reused. */
+export async function cachedConfig(pi: ExtensionAPI, cwd: string): Promise<WtWorktreeConfig> {
+  const s = instanceState(pi)
+  if (!s.config || s.config.cwd !== cwd) s.config = { cwd, cfg: await loadConfig(pi, cwd) }
+  return s.config.cfg
+}
+
 interface SessionRef {
   sessionId: string
 }
@@ -1216,7 +1225,7 @@ async function setup(
     return
   }
 
-  const config = await loadConfig(pi, cwd)
+  const config = await cachedConfig(pi, cwd)
   const base = await resolveBase(pi, cwd)
   if (!base) {
     notify(ctx, "pi-worktree: could not determine a base branch (no remote and no branch?)", "warning")
@@ -1532,7 +1541,7 @@ export default async function (pi: ExtensionAPI) {
       emptyNotified = false
       if (!ctx.hasUI) return
       // mergePrompt=false keeps the worktree and the status line but never interrupts.
-      if (!(await loadConfig(pi, ctx.cwd)).mergePrompt) return
+      if (!(await cachedConfig(pi, ctx.cwd)).mergePrompt) return
       if (!shouldOfferMerge(work, askedFor)) return // already offered exactly this much
       askedFor = workSignature(work)
       await askMerge(pi, ctx, session, state, setState, setMerging)
@@ -1553,7 +1562,7 @@ export default async function (pi: ExtensionAPI) {
         restoreFooter(pi, ctx)
         return
       }
-      const config = await loadConfig(pi, ctx.cwd)
+      const config = await cachedConfig(pi, ctx.cwd)
       const work = await pendingWork(pi, st)
       if (!config.reap || hasWork(work) || work === null) {
         // Keep the work and the record: the next startup reports it as abandoned.

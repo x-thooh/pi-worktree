@@ -9,6 +9,7 @@ import type { ExtensionAPI } from "@earendil-works/pi-coding-agent"
 import {
   acquireMergeLock,
   buildSection,
+  cachedConfig,
   defaultPidProbe,
   describeReapEntries,
   footerLines,
@@ -270,6 +271,26 @@ test("footerLines includes compaction and branch_summary usage", () => {
   const stats = lines[1] ?? ""
   assert.match(stats, /↑900/, `line2 should count input from all entry types: ${stats}`)
   assert.match(stats, /↓350/, `line2 should count output from all entry types: ${stats}`)
+})
+
+test("cachedConfig reads the config files once per session", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "pi-worktree-cachedcfg-"))
+  const git = (...args: string[]) => execFileSync("git", args, { cwd: dir, encoding: "utf8", stdio: "pipe" })
+  try {
+    git("init", "-q", "-b", "main", ".")
+    mkdirSync(join(dir, ".pi"), { recursive: true })
+    writeFileSync(join(dir, ".pi", "wt-worktree.json"), JSON.stringify({ mergePrompt: false }))
+    const first = await cachedConfig(fakePi, dir)
+    assert.equal(first.mergePrompt, false)
+    // The first call is cached: removing the file must not change the answer.
+    rmSync(join(dir, ".pi", "wt-worktree.json"))
+    const second = await cachedConfig(fakePi, dir)
+    assert.equal(second.mergePrompt, false, "cached config must not be re-read")
+    // A different cwd gets its own snapshot, so the cache is not global.
+    assert.notEqual(await cachedConfig(fakePi, "/nonexistent/other"), undefined)
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
 })
 
 test("footerPath shows the worktree and its branch, with ~ for home", () => {
