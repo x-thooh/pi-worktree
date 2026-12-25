@@ -53,6 +53,8 @@ and updates over SSH with no proxy:
 | `/wt-status` | Local branch, worktree path, base ref, merge target, pending work |
 | `/wt-diff` | Branch ahead/behind its target, files changed vs base, uncommitted work, target vs upstream |
 | `/wt-merge` | Merge the worktree branch back into its target branch now |
+| `/wt-new [branch]` | Create a worktree for this session now (default branch `pi/<stamp>`); refuses when this session already holds one |
+| `/wt-rm [branch] [-f] [-D]` | Remove a worktree (default: this session's); `-f` forces a dirty one, `-D` deletes an unmerged branch |
 | `/wt-clean` | List leftover worktrees with a verdict each; `--apply` reclaims them |
 
 ## Reading the status

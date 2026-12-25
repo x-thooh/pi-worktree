@@ -1,5 +1,13 @@
 # Changelog
 
+## [Unreleased]
+
+- New `/wt-new [branch]`: create a worktree for the current session on demand,
+  with the same base, path template, hooks and record as startup creation.
+- New `/wt-rm [branch] [-f] [-D]`: remove this session's worktree (or the named
+  branch) and clear its record; `-f`/`-D` pass `--force`/`--force-delete` to
+  `wt remove` when you explicitly ask for them.
+
 ## [0.5.0]
 
 - The footer's first line now names the session's worktree and its branch instead

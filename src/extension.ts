@@ -744,9 +744,9 @@ async function otherSessionWorktrees(pi: ExtensionAPI, cwd: string, sessionId: s
  * itself refuses a worktree that is dirty or on an unmerged branch, which is the
  * second safety net behind reapDecision.
  */
-async function removeWorktree(pi: ExtensionAPI, cwd: string, branch: string) {
+async function removeWorktree(pi: ExtensionAPI, cwd: string, branch: string, extra: string[] = []) {
   const root = (await primaryWorktree(pi, cwd)) ?? cwd
-  return pi.exec("wt", ["remove", branch, "-y", "--format", "json"], { cwd: root, timeout: 120_000 })
+  return pi.exec("wt", ["remove", branch, "-y", ...extra, "--format", "json"], { cwd: root, timeout: 120_000 })
 }
 
 // --- Merge lock ---------------------------------------------------------------
@@ -1064,6 +1064,21 @@ async function findWorktreePath(pi: ExtensionAPI, cwd: string, branch: string): 
 }
 
 /** Commits and uncommitted files the worktree carries on top of its base. */
+/** Parse `/wt-rm` args: optional branch plus -f/--force and -D/--force-delete. */
+export function parseRemoveArgs(args: string): { branch?: string; force: boolean; forceDelete: boolean } {
+  let branch: string | undefined
+  let force = false
+  let forceDelete = false
+  for (const tok of args.trim().split(/\s+/).filter(Boolean)) {
+    if (tok === "-f" || tok === "--force") force = true
+    else if (tok === "-D" || tok === "--force-delete") forceDelete = true
+    else if (tok.startsWith("-")) throw new Error(`unknown option: ${tok}`)
+    else if (branch) throw new Error("only one branch can be given")
+    else branch = tok
+  }
+  return { branch, force, forceDelete }
+}
+
 export interface PendingWork {
   commits: number
   files: number
@@ -1318,7 +1333,25 @@ async function setup(
     notify(ctx, `pi-worktree: ${others.length} other live pi worktree(s) in this repo: ${others.join(", ")}`, "info")
   }
 
-  const branch = makeBranchName()
+  await createWorktree(pi, ctx, session, setState, config, base)
+}
+
+/** Create the worktree for this session via `wt switch --create` and record it. */
+async function createWorktree(
+  pi: ExtensionAPI,
+  ctx: ExtensionContext,
+  session: SessionRef,
+  setState: (st: WorktreeState | null) => void,
+  config: WtWorktreeConfig,
+  base: { base: string; target: string; baseIsRemote: boolean },
+  branch = makeBranchName(),
+): Promise<void> {
+  const cwd = ctx.cwd
+  const projectRoot = await primaryWorktree(pi, cwd)
+  if (!projectRoot) {
+    setState(null)
+    return
+  }
   const { template, source } = resolvePathTemplate(config)
   const path = worktreePathFor(template, projectRoot, cwd, branch)
 
@@ -1631,6 +1664,76 @@ export default async function (pi: ExtensionAPI) {
     } catch (err) {
       console.error("[pi-worktree] session_shutdown error:", err)
     }
+  })
+
+  pi.registerCommand("wt-new", {
+    description: "Create a new wt worktree for this session now (optional: <branch>)",
+    handler: async (args: string, ctx: ExtensionCommandContext) => {
+      if (merging) {
+        notify(ctx, "pi-worktree: merge in progress — nothing created", "warning")
+        return
+      }
+      if (state && worktreeExists(state)) {
+        notify(ctx, `pi-worktree: already in worktree ${state.branch} — /wt-merge or /wt-rm it first`, "warning")
+        return
+      }
+      const branch = args.trim()
+      if (/\s/.test(branch) || branch.startsWith("-")) {
+        notify(ctx, "pi-worktree: usage: /wt-new [branch]", "warning")
+        return
+      }
+      if (!(await isGitRepo(pi, ctx.cwd))) {
+        notify(ctx, "pi-worktree: not a git repository", "warning")
+        return
+      }
+      if (await inLinkedWorktree(pi, ctx.cwd)) {
+        notify(ctx, `pi-worktree: already inside a worktree (${ctx.cwd}) — not creating another`, "info")
+        return
+      }
+      const config = await cachedConfig(pi, ctx.cwd)
+      const base = await resolveBase(pi, ctx.cwd)
+      if (!base) {
+        notify(ctx, "pi-worktree: could not determine a base branch (no remote and no branch?)", "warning")
+        return
+      }
+      await createWorktree(pi, ctx, session, setState, config, base, branch || makeBranchName())
+      if (state) installFooter(pi, ctx, () => state)
+    },
+  })
+
+  pi.registerCommand("wt-rm", {
+    description: "Remove a worktree (default: this session's); -f forces a dirty one, -D deletes an unmerged branch",
+    handler: async (args: string, ctx: ExtensionCommandContext) => {
+      if (merging) {
+        notify(ctx, "pi-worktree: merge in progress — nothing removed", "warning")
+        return
+      }
+      let parsed: ReturnType<typeof parseRemoveArgs>
+      try {
+        parsed = parseRemoveArgs(args)
+      } catch (err) {
+        notify(ctx, `pi-worktree: ${(err as Error).message}`, "error")
+        return
+      }
+      const branch = parsed.branch ?? state?.branch
+      if (!branch) {
+        notify(ctx, "pi-worktree: no active worktree (pass a branch to remove another one)", "info")
+        return
+      }
+      const extra = [...(parsed.force ? ["--force"] : []), ...(parsed.forceDelete ? ["--force-delete"] : [])]
+      const res = await removeWorktree(pi, ctx.cwd, branch, extra)
+      if (res.code !== 0) {
+        const why = firstLine(res.stderr) || firstLine(res.stdout) || "unknown error"
+        notify(ctx, `pi-worktree: could not remove ${branch}: ${why} (dirty: -f, unmerged branch: -D)`, "error")
+        return
+      }
+      if (state && branch === state.branch) {
+        await removeState(pi, ctx.cwd, session.sessionId)
+        setState(null)
+        await updateStatus(ctx, pi, null)
+      }
+      notify(ctx, `pi-worktree: removed ${branch}`, "info")
+    },
   })
 
   pi.registerCommand("wt-merge", {

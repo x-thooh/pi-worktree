@@ -18,6 +18,7 @@ import {
   hasWork,
   isBaseline,
   loadConfig,
+  parseRemoveArgs,
   parseStatus,
   pendingWork,
   reapDecision,
@@ -182,6 +183,14 @@ test("hook output present at creation does not count as work", async () => {
   } finally {
     rmSync(dir, { recursive: true, force: true })
   }
+})
+
+test("parseRemoveArgs accepts one branch and the force flags", () => {
+  assert.deepEqual(parseRemoveArgs(""), { branch: undefined, force: false, forceDelete: false })
+  assert.deepEqual(parseRemoveArgs(" pi/a "), { branch: "pi/a", force: false, forceDelete: false })
+  assert.deepEqual(parseRemoveArgs("-f pi/a -D"), { branch: "pi/a", force: true, forceDelete: true })
+  assert.throws(() => parseRemoveArgs("--bogus"))
+  assert.throws(() => parseRemoveArgs("a b"))
 })
 
 test("refLabel names the role from git, not from the shape of the name", async () => {
