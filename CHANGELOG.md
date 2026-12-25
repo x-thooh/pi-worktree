@@ -1,6 +1,6 @@
 # Changelog
 
-## [Unreleased]
+## [0.6.0]
 
 - New `/wt-new [branch]`: create a worktree for the current session on demand,
   with the same base, path template, hooks and record as startup creation.
