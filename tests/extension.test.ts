@@ -23,6 +23,7 @@ import {
   pendingWork,
   reapDecision,
   refLabel,
+  refreshHead,
   renderTemplate,
   sanitize,
   sessionAlive,
@@ -281,6 +282,43 @@ test("footerLines includes compaction and branch_summary usage", () => {
   const stats = lines[1] ?? ""
   assert.match(stats, /↑900/, `line2 should count input from all entry types: ${stats}`)
   assert.match(stats, /↓350/, `line2 should count output from all entry types: ${stats}`)
+})
+
+test("refreshHead follows the worktree's real HEAD, including detached", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "pi-worktree-head-"))
+  const git = (...args: string[]) => execFileSync("git", args, { cwd: dir, encoding: "utf8", stdio: "pipe" })
+  try {
+    git("init", "-q", "-b", "main", ".")
+    git("config", "user.email", "t@example.com")
+    git("config", "user.name", "t")
+    writeFileSync(join(dir, "a.txt"), "hi")
+    git("add", ".")
+    git("commit", "-qm", "init")
+    git("checkout", "-qb", "other")
+    const st = { path: dir, branch: "pi/created" } as WorktreeState
+    await refreshHead(fakePi, st)
+    assert.equal(st.head, "other", "footer should follow a branch switched inside the worktree")
+    git("checkout", "-q", "--detach", "HEAD")
+    await refreshHead(fakePi, st)
+    assert.match(st.head ?? "", /^detached@[0-9a-f]+$/)
+    assert.equal(st.branch, "pi/created", "the record identity must stay the created branch")
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test("footerLines prefers the live HEAD over the created branch name", () => {
+  const ctx: any = {
+    sessionManager: { getEntries: () => [], getSessionName: () => undefined },
+    model: { id: "m", provider: "p", reasoning: false },
+    thinkingLevel: undefined,
+    getContextUsage: () => null,
+  }
+  const theme = { fg: (_: string, t: string) => t }
+  const st: any = { path: "/tmp/x", branch: "pi/created", head: "other", base: "main", target: "main", pathSource: "t", createdAt: 0 }
+  assert.match(footerLines(240, theme, ctx, new Map(), st)[0] ?? "", /\(other\)$/)
+  st.head = undefined
+  assert.match(footerLines(240, theme, ctx, new Map(), st)[0] ?? "", /\(pi\/created\)$/)
 })
 
 test("cachedConfig reads the config files once per session", async () => {

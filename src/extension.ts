@@ -47,6 +47,12 @@ export interface WorktreeState {
   /** True when the base is a remote-tracking ref (origin/main), false for a local branch. */
   baseIsRemote?: boolean
   /**
+   * The worktree's real HEAD at the last refresh, for display only. `branch`
+   * stays the record identity — what /wt-merge merges — so a checkout inside the
+   * worktree can never make the extension merge a branch it did not create.
+   */
+  head?: string
+  /**
    * Untracked paths that already existed once the worktree was set up — project
    * hook output (copied local config, warm caches, marker files). They are not
    * the agent's work, so they must not trigger the merge prompt.
@@ -361,11 +367,30 @@ async function updateStatus(
       ctx.ui.setStatus(STATUS_KEY, undefined)
       restoreFooter(pi, ctx)
     } else {
+      await refreshHead(pi, st)
       ctx.ui.setStatus(STATUS_KEY, await statusLine(pi, st, work))
     }
     instanceState(pi).footerTui?.requestRender()
   } catch {
     // status is cosmetic; never fail the session over it
+  }
+}
+
+/** Refresh `st.head` from the worktree's real HEAD. Display only; never throws. */
+export async function refreshHead(pi: ExtensionAPI, st: WorktreeState): Promise<void> {
+  try {
+    const res = await git(pi, st.path, ["rev-parse", "--abbrev-ref", "HEAD"])
+    const out = res.code === 0 ? res.stdout.trim() : ""
+    if (!out) return
+    if (out !== "HEAD") {
+      st.head = out
+      return
+    }
+    // Detached: the created branch name would be a lie, so name the commit.
+    const sha = await git(pi, st.path, ["rev-parse", "--short", "HEAD"])
+    st.head = sha.code === 0 ? `detached@${sha.stdout.trim()}` : undefined
+  } catch {
+    // display only
   }
 }
 
@@ -460,7 +485,7 @@ export function footerLines(
   statuses: ReadonlyMap<string, string>,
   st: WorktreeState,
 ): string[] {
-  const pwd = footerPath(st.path, st.branch, ctx.sessionManager.getSessionName())
+  const pwd = footerPath(st.path, st.head ?? st.branch, ctx.sessionManager.getSessionName())
   const lines = [truncateToWidth(theme.fg("dim", pwd), width, theme.fg("dim", "..."))]
 
   const t = usageTotals(ctx)
@@ -516,7 +541,9 @@ function installFooter(pi: ExtensionAPI, ctx: ExtensionContext, getState: () => 
         invalidate() {},
         render(width: number): string[] {
           const st = getState()
-          if (!st) return []
+          // A stale state must not leave an empty footer behind (that hides the
+          // built-in one). Returning [] would; return one blank line instead.
+          if (!st) return [""]
           try {
             return footerLines(width, theme, ctx, footerData.getExtensionStatuses(), st)
           } catch {
@@ -1590,6 +1617,10 @@ export default async function (pi: ExtensionAPI) {
   pi.on("before_agent_start", async (event: BeforeAgentStartEvent, ctx: ExtensionContext) => {
     if (!state) return
     event.systemPromptOptions.sections[SECTION_NAME] = buildSection(state)
+    // Without this the prompt's <cwd> section names the launch checkout while the
+    // section below says to work in the worktree. Tools keep the session cwd (pi
+    // cannot change it), which is why the section spells out absolute paths.
+    event.systemPromptOptions.cwd = state.path
     // post-start hooks are spawned in the background by wt, so they may land
     // after the snapshot taken at creation. Widen the baseline before the agent
     // touches anything; files it creates from here on still count as work.

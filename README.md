@@ -67,6 +67,14 @@ launch cwd, which never changes after the worktree is created:
 ~/.wt/pi-worktree-pi-20261115-130108-ysgo (pi/20261115-130108-ysgo)
 ```
 
+The parenthesised branch is the worktree's real HEAD, refreshed at each status
+update: after `git checkout other` inside the worktree the footer shows `(other)`,
+and a detached HEAD shows `(detached@<sha>)`. `branch` in the record stays the
+created `pi/<stamp>` branch, so `/wt-merge` always merges the branch the
+extension created. The system prompt's `<cwd>` section is set to the worktree
+path as well; Pi's own process cwd and tool defaults stay at the launch checkout
+(Pi cannot change them), which is why the injected section asks for absolute paths.
+
 The token stats, model and extension-status lines below it are unchanged. When a
 session has no worktree (not a repo, or Pi started inside a linked worktree) the
 built-in footer stays in place.

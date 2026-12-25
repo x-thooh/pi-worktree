@@ -7,6 +7,13 @@
 - New `/wt-rm [branch] [-f] [-D]`: remove this session's worktree (or the named
   branch) and clear its record; `-f`/`-D` pass `--force`/`--force-delete` to
   `wt remove` when you explicitly ask for them.
+- The footer's `(...)` branch now follows the worktree's real HEAD (refreshed on
+  each status update; detached HEAD renders as `detached@<sha>`). The record's
+  `branch` stays the created branch, so `/wt-merge` never merges a branch the
+  extension did not create.
+- `before_agent_start` sets `systemPromptOptions.cwd` to the worktree path, so
+  the prompt's `<cwd>` section no longer names the launch checkout. Tools keep
+  Pi's session cwd, so the injected section still asks for absolute paths.
 
 ## [0.5.0]
 
